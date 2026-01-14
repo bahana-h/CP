@@ -374,72 +374,81 @@ class LocationManager {
 
 // MARK: - Business API Service
 
-/// Service to fetch real businesses from Yelp Fusion API
+/// Service to fetch real businesses from Foursquare Places API
 class BusinessAPIService {
     // Note: In production, store API key securely (e.g., environment variable)
-    // For this demo, users will need to provide their own Yelp API key
     private let apiKey: String?
-    private let baseURL = "https://api.yelp.com/v3/businesses/search"
+    private let baseURL = "https://api.foursquare.com/v3/places/search"
     
     init(apiKey: String? = nil) {
         self.apiKey = apiKey
     }
     
-    /// Fetches businesses from Yelp API based on location and category
+    /// Fetches businesses from Foursquare API based on location and category
     func fetchBusinesses(location: String, category: String? = nil, limit: Int = 20) async throws -> [Business] {
-        // If no API key provided, return sample data with location info
+        // If no API key provided, return empty array
         guard let apiKey = apiKey, !apiKey.isEmpty else {
-            print("ℹ️  No Yelp API key provided. Using sample businesses with location data.")
+            print("ℹ️  No Foursquare API key provided. Using sample businesses with location data.")
             return []
         }
         
-        var urlString = "\(baseURL)?location=\(location.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? location)&limit=\(limit)"
+        // Build query parameters
+        var queryItems = [URLQueryItem]()
+        queryItems.append(URLQueryItem(name: "query", value: category ?? "business"))
+        queryItems.append(URLQueryItem(name: "near", value: location))
+        queryItems.append(URLQueryItem(name: "limit", value: String(limit)))
+        queryItems.append(URLQueryItem(name: "fields", value: "fsq_id,name,location,categories,rating,phone,geocodes"))
         
-        if let category = category {
-            // Map our categories to Yelp categories
-            let yelpCategory = mapCategoryToYelp(category)
-            urlString += "&categories=\(yelpCategory)"
-        }
+        var urlComponents = URLComponents(string: baseURL)
+        urlComponents?.queryItems = queryItems
         
-        guard let url = URL(string: urlString) else {
+        guard let url = urlComponents?.url else {
             throw NSError(domain: "BusinessAPIService", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid URL"])
         }
         
         var request = URLRequest(url: url)
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue(apiKey, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpMethod = "GET"
         
         let (data, response) = try await URLSession.shared.data(for: request)
         
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
-            throw NSError(domain: "BusinessAPIService", code: 2, userInfo: [NSLocalizedDescriptionKey: "API request failed"])
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw NSError(domain: "BusinessAPIService", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid response"])
+        }
+        
+        guard httpResponse.statusCode == 200 else {
+            let errorMessage = String(data: data, encoding: .utf8) ?? "API request failed"
+            throw NSError(domain: "BusinessAPIService", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: "API request failed: \(errorMessage)"])
         }
         
         let decoder = JSONDecoder()
-        let yelpResponse = try decoder.decode(YelpSearchResponse.self, from: data)
+        let foursquareResponse = try decoder.decode(FoursquareSearchResponse.self, from: data)
         
-        return yelpResponse.businesses.map { yelpBusiness in
-            let category = mapYelpCategoryToBusinessCategory(yelpBusiness.categories.first?.alias ?? "")
+        return foursquareResponse.results.map { foursquarePlace in
+            let category = mapFoursquareCategoryToBusinessCategory(foursquarePlace.categories.first?.name ?? "")
+            let address = formatFoursquareAddress(foursquarePlace.location)
             let business = Business(
-                name: yelpBusiness.name,
+                name: foursquarePlace.name,
                 category: category,
-                address: yelpBusiness.location.displayAddress.joined(separator: ", "),
-                phone: yelpBusiness.phone,
-                description: yelpBusiness.categories.map { $0.title }.joined(separator: ", "),
+                address: address,
+                phone: foursquarePlace.phone,
+                description: foursquarePlace.categories.map { $0.name }.joined(separator: ", "),
                 isVerified: true,
-                latitude: yelpBusiness.coordinates.latitude,
-                longitude: yelpBusiness.coordinates.longitude,
-                zipCode: extractZipCode(from: yelpBusiness.location.displayAddress)
+                latitude: foursquarePlace.geocodes.main?.latitude,
+                longitude: foursquarePlace.geocodes.main?.longitude,
+                zipCode: foursquarePlace.location.postcode
             )
             
-            // Convert Yelp rating (0-5) to our rating system
-            if yelpBusiness.rating > 0 {
+            // Convert Foursquare rating to our rating system (if available)
+            if let rating = foursquarePlace.rating {
+                // Foursquare ratings are typically 0-10, convert to 1-5 scale
+                let normalizedRating = min(5, max(1, Int((rating / 10.0) * 5.0) + 1))
                 let review = Review(
                     id: UUID(),
-                    userId: "yelp",
-                    rating: Int(yelpBusiness.rating),
-                    comment: "Yelp rating: \(yelpBusiness.rating) stars",
+                    userId: "foursquare",
+                    rating: normalizedRating,
+                    comment: "Foursquare rating: \(String(format: "%.1f", rating))/10",
                     date: Date()
                 )
                 business.addReview(review)
@@ -449,90 +458,132 @@ class BusinessAPIService {
         }
     }
     
-    /// Maps our business categories to Yelp API categories
-    private func mapCategoryToYelp(_ category: String) -> String {
-        switch category.lowercased() {
-        case "food", "food & dining":
-            return "restaurants"
-        case "retail", "retail & shopping":
-            return "shopping"
-        case "services":
-            return "localservices"
-        case "entertainment":
-            return "arts"
-        case "health", "health & wellness":
-            return "health"
-        default:
-            return "all"
+    /// Formats Foursquare location into address string
+    private func formatFoursquareAddress(_ location: FoursquareLocation) -> String {
+        var addressParts: [String] = []
+        
+        if let address = location.address {
+            addressParts.append(address)
         }
+        if let locality = location.locality {
+            addressParts.append(locality)
+        }
+        if let region = location.region {
+            addressParts.append(region)
+        }
+        if let postcode = location.postcode {
+            addressParts.append(postcode)
+        }
+        if let country = location.country {
+            addressParts.append(country)
+        }
+        
+        return addressParts.joined(separator: ", ")
     }
     
-    /// Maps Yelp category to our BusinessCategory enum
-    private func mapYelpCategoryToBusinessCategory(_ yelpCategory: String) -> BusinessCategory {
-        switch yelpCategory.lowercased() {
-        case "restaurants", "food", "cafes":
+    /// Maps Foursquare category to our BusinessCategory enum
+    private func mapFoursquareCategoryToBusinessCategory(_ categoryName: String) -> BusinessCategory {
+        let lowerCategory = categoryName.lowercased()
+        
+        // Food & Dining
+        if lowerCategory.contains("restaurant") || lowerCategory.contains("food") || 
+           lowerCategory.contains("cafe") || lowerCategory.contains("bakery") ||
+           lowerCategory.contains("bar") || lowerCategory.contains("coffee") {
             return .food
-        case "shopping", "retail":
+        }
+        
+        // Retail & Shopping
+        if lowerCategory.contains("shop") || lowerCategory.contains("store") ||
+           lowerCategory.contains("retail") || lowerCategory.contains("market") ||
+           lowerCategory.contains("mall") || lowerCategory.contains("boutique") {
             return .retail
-        case "localservices", "services":
+        }
+        
+        // Services
+        if lowerCategory.contains("service") || lowerCategory.contains("salon") ||
+           lowerCategory.contains("spa") || lowerCategory.contains("repair") ||
+           lowerCategory.contains("cleaning") || lowerCategory.contains("laundry") {
             return .services
-        case "arts", "entertainment":
+        }
+        
+        // Entertainment
+        if lowerCategory.contains("entertainment") || lowerCategory.contains("theater") ||
+           lowerCategory.contains("cinema") || lowerCategory.contains("museum") ||
+           lowerCategory.contains("art") || lowerCategory.contains("music") ||
+           lowerCategory.contains("nightclub") || lowerCategory.contains("venue") {
             return .entertainment
-        case "health", "fitness", "beautysvc":
+        }
+        
+        // Health & Wellness
+        if lowerCategory.contains("health") || lowerCategory.contains("fitness") ||
+           lowerCategory.contains("gym") || lowerCategory.contains("wellness") ||
+           lowerCategory.contains("medical") || lowerCategory.contains("clinic") ||
+           lowerCategory.contains("pharmacy") || lowerCategory.contains("yoga") {
             return .health
-        default:
-            return .food // Default fallback
         }
-    }
-    
-    /// Extracts zip code from address array
-    private func extractZipCode(from address: [String]) -> String? {
-        // Zip code is typically in the last address component
-        if let lastComponent = address.last {
-            let zipPattern = #"\b\d{5}(-\d{4})?\b"#
-            let regex = try? NSRegularExpression(pattern: zipPattern)
-            let range = NSRange(location: 0, length: lastComponent.utf16.count)
-            if let match = regex?.firstMatch(in: lastComponent, options: [], range: range) {
-                return (lastComponent as NSString).substring(with: match.range)
-            }
-        }
-        return nil
+        
+        // Default fallback
+        return .food
     }
 }
 
-// MARK: - Yelp API Response Models
+// MARK: - Foursquare API Response Models
 
-/// Response structure from Yelp Fusion API
-struct YelpSearchResponse: Codable {
-    let businesses: [YelpBusiness]
+/// Response structure from Foursquare Places API
+struct FoursquareSearchResponse: Codable {
+    let results: [FoursquarePlace]
 }
 
-struct YelpBusiness: Codable {
-    let id: String
+struct FoursquarePlace: Codable {
+    let fsqId: String
     let name: String
-    let rating: Double
+    let location: FoursquareLocation
+    let categories: [FoursquareCategory]
+    let rating: Double?
     let phone: String?
-    let location: YelpLocation
-    let coordinates: YelpCoordinates
-    let categories: [YelpCategory]
-}
-
-struct YelpLocation: Codable {
-    let displayAddress: [String]
+    let geocodes: FoursquareGeocodes
     
     enum CodingKeys: String, CodingKey {
-        case displayAddress = "display_address"
+        case fsqId = "fsq_id"
+        case name
+        case location
+        case categories
+        case rating
+        case phone
+        case geocodes
     }
 }
 
-struct YelpCoordinates: Codable {
-    let latitude: Double
-    let longitude: Double
+struct FoursquareLocation: Codable {
+    let address: String?
+    let locality: String?
+    let region: String?
+    let postcode: String?
+    let country: String?
+    let formattedAddress: String?
+    
+    enum CodingKeys: String, CodingKey {
+        case address
+        case locality
+        case region
+        case postcode
+        case country
+        case formattedAddress = "formatted_address"
+    }
 }
 
-struct YelpCategory: Codable {
-    let alias: String
-    let title: String
+struct FoursquareCategory: Codable {
+    let id: Int
+    let name: String
+}
+
+struct FoursquareGeocodes: Codable {
+    let main: FoursquareCoordinates?
+}
+
+struct FoursquareCoordinates: Codable {
+    let latitude: Double
+    let longitude: Double
 }
 
 // MARK: - Bot Verification System
@@ -818,8 +869,8 @@ class LocalBusinessApp {
         self.qaSystem = QASystem(manager: manager)
         self.reportGenerator = ReportGenerator(manager: manager)
         self.locationManager = LocationManager()
-        // Users can set their Yelp API key via environment variable: YELP_API_KEY
-        let apiKey = ProcessInfo.processInfo.environment["YELP_API_KEY"]
+        // Use Foursquare API key from environment variable or default to provided key
+        let apiKey = ProcessInfo.processInfo.environment["FOURSQUARE_API_KEY"] ?? "0RC34VOFJWSSGQIDIJXWYZPBWJFZI0YBFIITH2X2VON0T4KA"
         self.apiService = BusinessAPIService(apiKey: apiKey)
         self.userLocation = (nil, nil, nil)
     }
@@ -962,7 +1013,7 @@ class LocalBusinessApp {
         print("LOADING BUSINESSES")
         print("-" * 60)
         print("Would you like to:")
-        print("1. Fetch real businesses from Yelp API (requires API key)")
+        print("1. Fetch real businesses from Foursquare Places API")
         print("2. Use sample businesses with location data")
         print("Enter choice (1 or 2): ", terminator: "")
         
@@ -979,7 +1030,7 @@ class LocalBusinessApp {
         }
     }
     
-    /// Fetches real businesses from Yelp API
+    /// Fetches real businesses from Foursquare Places API
     private func fetchRealBusinesses() {
         guard let location = userLocation.zipCode ?? userLocation.latitude.map({ "\($0),\(userLocation.longitude ?? 0)" }) else {
             print("❌ No location available for API search")
@@ -987,17 +1038,13 @@ class LocalBusinessApp {
             return
         }
         
-        print("\nFetching businesses from Yelp API...")
-        print("(Note: Set YELP_API_KEY environment variable to use real API)")
-        print("Example: export YELP_API_KEY='your-api-key-here'")
-        print("Getting a free API key: https://www.yelp.com/developers")
+        print("\nFetching businesses from Foursquare Places API...")
+        print("(Using Foursquare API to find real local businesses)")
         
         // Check if API key is available
-        let apiKey = ProcessInfo.processInfo.environment["YELP_API_KEY"]
-        if apiKey == nil || apiKey!.isEmpty {
-            print("ℹ️  No Yelp API key found. Using sample businesses with location data.")
-            print("   To use real businesses, get a free API key from Yelp and set it:")
-            print("   export YELP_API_KEY='your-api-key-here'")
+        let apiKey = ProcessInfo.processInfo.environment["FOURSQUARE_API_KEY"] ?? "0RC34VOFJWSSGQIDIJXWYZPBWJFZI0YBFIITH2X2VON0T4KA"
+        if apiKey.isEmpty {
+            print("ℹ️  No Foursquare API key found. Using sample businesses with location data.")
             setupSampleData()
             return
         }
@@ -1038,7 +1085,7 @@ class LocalBusinessApp {
                 }
                 manager.addBusiness(business)
             }
-            print("✅ Loaded \(loadedBusinesses.count) businesses from Yelp API")
+            print("✅ Loaded \(loadedBusinesses.count) businesses from Foursquare Places API")
         }
     }
     
@@ -1648,4 +1695,5 @@ class LocalBusinessApp {
 /// Main entry point for the application
 let app = LocalBusinessApp()
 app.run()
+
 
